@@ -1,4 +1,5 @@
 from decimal import Decimal
+from uuid import UUID
 
 from sqlalchemy.orm import Session
 
@@ -14,11 +15,13 @@ class PaymentRepository:
         merchant_id: str,
         amount: Decimal,
         currency: str,
+        idempotency_key: UUID,
     ) -> Payment:
         payment = Payment(
             merchant_id=merchant_id,
             amount=amount,
             currency=currency,
+            idempotency_key=idempotency_key,
         )
 
         self.db.add(payment)
@@ -63,6 +66,18 @@ class PaymentRepository:
             self.db.query(Payment)
             .filter(Payment.id == payment_id)
             .with_for_update()
+            .first()
+        )
+
+    def get_by_idempotency_key(
+        self,
+        idempotency_key: UUID,
+    ) -> Payment | None:
+        return (
+            self.db.query(Payment)
+            .filter(
+                Payment.idempotency_key == idempotency_key,
+            )
             .first()
         )
 

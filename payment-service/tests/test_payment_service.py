@@ -1,4 +1,5 @@
 from decimal import Decimal
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -16,11 +17,13 @@ class FakePayment:
         merchant_id,
         amount,
         currency,
+        idempotency_key,
     ):
         self.id = payment_id
         self.merchant_id = merchant_id
         self.amount = amount
         self.currency = currency
+        self.idempotency_key = idempotency_key
 
 
 class FakePaymentRepository:
@@ -38,12 +41,14 @@ class FakePaymentRepository:
         merchant_id: str,
         amount: Decimal,
         currency: str,
+        idempotency_key: UUID,
     ):
         self.created_payment = FakePayment(
             payment_id=1,
             merchant_id=merchant_id,
             amount=amount,
             currency=currency,
+            idempotency_key=idempotency_key,
         )
 
         return self.created_payment
@@ -63,6 +68,15 @@ class FakePaymentRepository:
     def get_by_id(self, payment_id: int):
         return self.payment_to_return
 
+    def get_by_idempotency_key(self, idempotency_key: UUID):
+        if (
+            self.created_payment is not None
+            and self.created_payment.idempotency_key == idempotency_key
+        ):
+            return self.created_payment
+
+        return None
+
     def get_all(
         self,
         limit: int,
@@ -75,17 +89,20 @@ def test_create_payment():
     repository = FakePaymentRepository()
     service = PaymentService(repository)
 
+    idempotency_key = uuid4()
+
     data = PaymentCreate(
         merchant_id="merchant-1",
         amount=Decimal("10.50"),
         currency="EUR",
     )
 
-    result = service.create_payment(data)
+    result = service.create_payment(data, idempotency_key)
 
     assert result.merchant_id == "merchant-1"
     assert result.amount == Decimal("10.50")
     assert result.currency == "EUR"
+    assert result.idempotency_key == idempotency_key
 
     assert repository.attempt_created is True
     assert repository.committed is True

@@ -1,6 +1,7 @@
 from decimal import Decimal
 from threading import Event, Thread
 from time import sleep
+from uuid import uuid4
 
 import pytest
 
@@ -15,6 +16,8 @@ def test_transaction_rolls_back(monkeypatch):
     db = SessionLocal()
     repository = PaymentRepository(db)
     service = PaymentService(repository)
+
+    idempotency_key = uuid4()
 
     data = PaymentCreate(
         merchant_id="rollback-test",
@@ -37,8 +40,8 @@ def test_transaction_rolls_back(monkeypatch):
     monkeypatch.setattr(repository, "create", create_and_remember)
     monkeypatch.setattr(repository, "create_attempt", fail_attempt)
 
-    with pytest.raises(RuntimeError):
-        service.create_payment(data)
+    with pytest.raises(RuntimeError, match="forced failure"):
+        service.create_payment(data, idempotency_key)
 
     db.close()
 
@@ -49,6 +52,13 @@ def test_transaction_rolls_back(monkeypatch):
     assert (
         check_db.query(PaymentAttempt)
         .filter(PaymentAttempt.payment_id == payment_id[0])
+        .first()
+        is None
+    )
+
+    assert (
+        check_db.query(Payment)
+        .filter(Payment.idempotency_key == idempotency_key)
         .first()
         is None
     )
