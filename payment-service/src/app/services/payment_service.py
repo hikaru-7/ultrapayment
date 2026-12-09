@@ -1,7 +1,5 @@
 from uuid import UUID
 
-from sqlalchemy.exc import IntegrityError
-
 from ..models.payment import Payment
 from ..repositories.payment_repository import PaymentRepository
 from ..schemas.payment import PaymentCreate
@@ -25,54 +23,35 @@ class PaymentService:
         data: PaymentCreate,
         idempotency_key: UUID,
     ):
-        existing_payment = (
-            self.repository.get_by_idempotency_key(
-                idempotency_key,
-            )
-        )
-
-        if existing_payment is not None:
-            self._check_idempotent_request(
-                existing_payment,
-                data,
-            )
-            return existing_payment
-
         try:
-            payment = self.repository.create(
+            payment = self.repository.create_if_absent(
                 merchant_id=data.merchant_id,
                 amount=data.amount,
                 currency=data.currency,
                 idempotency_key=idempotency_key,
             )
 
-            self.repository.create_attempt(
-                payment_id=payment.id,
-            )
+            if payment is None:
+                payment = (
+                    self.repository.get_by_idempotency_key_for_update(
+                        idempotency_key,
+                    )
+                )
+
+                if payment is None:
+                    raise RuntimeError(
+                        "Payment not found after idempotency conflict"
+                    )
+
+                self._check_idempotent_request(
+                    payment,
+                    data,
+                )
 
             self.repository.commit()
             self.repository.refresh(payment)
 
             return payment
-
-        except IntegrityError:
-            self.repository.rollback()
-
-            existing_payment = (
-                self.repository.get_by_idempotency_key(
-                    idempotency_key,
-                )
-            )
-
-            if existing_payment is None:
-                raise
-
-            self._check_idempotent_request(
-                existing_payment,
-                data,
-            )
-
-            return existing_payment
 
         except Exception:
             self.repository.rollback()

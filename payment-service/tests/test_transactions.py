@@ -6,17 +6,13 @@ from uuid import uuid4
 import pytest
 
 from app.db.database import SessionLocal
-from app.models.payment import Payment, PaymentAttempt
+from app.models.payment import Payment
 from app.repositories.payment_repository import PaymentRepository
 from app.schemas.payment import PaymentCreate
 from app.services.payment_service import PaymentService
 
 
 def test_transaction_rolls_back(monkeypatch):
-    db = SessionLocal()
-    repository = PaymentRepository(db)
-    service = PaymentService(repository)
-
     idempotency_key = uuid4()
 
     data = PaymentCreate(
@@ -25,45 +21,44 @@ def test_transaction_rolls_back(monkeypatch):
         currency="EUR",
     )
 
-    payment_id = []
-
-    def fail_attempt(payment_id: int):
+    def fail_commit():
         raise RuntimeError("forced failure")
 
-    original_create = repository.create
+    with SessionLocal() as db:
+        repository = PaymentRepository(db)
+        service = PaymentService(repository)
 
-    def create_and_remember(*args, **kwargs):
-        payment = original_create(*args, **kwargs)
-        payment_id.append(payment.id)
-        return payment
+        with monkeypatch.context() as patch:
+            patch.setattr(repository, "commit", fail_commit)
 
-    monkeypatch.setattr(repository, "create", create_and_remember)
-    monkeypatch.setattr(repository, "create_attempt", fail_attempt)
+            with pytest.raises(RuntimeError, match="forced failure"):
+                service.create_payment(data, idempotency_key)
 
-    with pytest.raises(RuntimeError, match="forced failure"):
-        service.create_payment(data, idempotency_key)
+    with SessionLocal() as check_db:
+        repository = PaymentRepository(check_db)
 
-    db.close()
+        existing_payment = (
+            repository.get_by_idempotency_key_for_update(
+                idempotency_key,
+            )
+        )
 
-    check_db = SessionLocal()
+        assert existing_payment is None
 
-    assert check_db.get(Payment, payment_id[0]) is None
+    with SessionLocal() as retry_db:
+        repository = PaymentRepository(retry_db)
+        service = PaymentService(repository)
 
-    assert (
-        check_db.query(PaymentAttempt)
-        .filter(PaymentAttempt.payment_id == payment_id[0])
-        .first()
-        is None
-    )
+        payment = service.create_payment(
+            data,
+            idempotency_key,
+        )
 
-    assert (
-        check_db.query(Payment)
-        .filter(Payment.idempotency_key == idempotency_key)
-        .first()
-        is None
-    )
+        assert payment.idempotency_key == idempotency_key
+        assert payment.amount == Decimal("25.50")
 
-    check_db.close()
+        retry_db.delete(payment)
+        retry_db.commit()
 
 
 def test_concurrent_payment_update():

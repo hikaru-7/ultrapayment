@@ -1,6 +1,7 @@
 from decimal import Decimal
 from uuid import UUID
 
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from ..models.payment import Payment, PaymentAttempt
@@ -10,24 +11,29 @@ class PaymentRepository:
     def __init__(self, db: Session):
         self.db = db
 
-    def create(
+    def create_if_absent(
         self,
         merchant_id: str,
         amount: Decimal,
         currency: str,
         idempotency_key: UUID,
-    ) -> Payment:
-        payment = Payment(
-            merchant_id=merchant_id,
-            amount=amount,
-            currency=currency,
-            idempotency_key=idempotency_key,
+    ) -> Payment | None:
+        statement = (
+            insert(Payment)
+            .values(
+                merchant_id=merchant_id,
+                amount=amount,
+                currency=currency,
+                idempotency_key=idempotency_key,
+                status="created",
+            )
+            .on_conflict_do_nothing(
+                index_elements=[Payment.idempotency_key],
+            )
+            .returning(Payment)
         )
 
-        self.db.add(payment)
-        self.db.flush()
-
-        return payment
+        return self.db.execute(statement).scalar_one_or_none()
 
     def create_attempt(
         self,
@@ -69,15 +75,14 @@ class PaymentRepository:
             .first()
         )
 
-    def get_by_idempotency_key(
+    def get_by_idempotency_key_for_update(
         self,
         idempotency_key: UUID,
     ) -> Payment | None:
         return (
             self.db.query(Payment)
-            .filter(
-                Payment.idempotency_key == idempotency_key,
-            )
+            .filter(Payment.idempotency_key == idempotency_key)
+            .with_for_update()
             .first()
         )
 

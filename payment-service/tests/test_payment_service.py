@@ -32,17 +32,22 @@ class FakePaymentRepository:
         self.payment_to_return = None
         self.all_payments = []
 
-        self.attempt_created = False
         self.committed = False
         self.rolled_back = False
 
-    def create(
+    def create_if_absent(
         self,
         merchant_id: str,
         amount: Decimal,
         currency: str,
         idempotency_key: UUID,
     ):
+        if (
+            self.created_payment is not None
+            and self.created_payment.idempotency_key == idempotency_key
+        ):
+            return None
+
         self.created_payment = FakePayment(
             payment_id=1,
             merchant_id=merchant_id,
@@ -52,9 +57,6 @@ class FakePaymentRepository:
         )
 
         return self.created_payment
-
-    def create_attempt(self, payment_id: int):
-        self.attempt_created = True
 
     def commit(self):
         self.committed = True
@@ -68,7 +70,10 @@ class FakePaymentRepository:
     def get_by_id(self, payment_id: int):
         return self.payment_to_return
 
-    def get_by_idempotency_key(self, idempotency_key: UUID):
+    def get_by_idempotency_key_for_update(
+        self,
+        idempotency_key: UUID,
+    ):
         if (
             self.created_payment is not None
             and self.created_payment.idempotency_key == idempotency_key
@@ -104,7 +109,6 @@ def test_create_payment():
     assert result.currency == "EUR"
     assert result.idempotency_key == idempotency_key
 
-    assert repository.attempt_created is True
     assert repository.committed is True
     assert repository.rolled_back is False
 

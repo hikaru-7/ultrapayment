@@ -4,83 +4,57 @@
 
 ## Сервисы
 
-Проект состоит из трех FastAPI-сервисов:
-
 - `user-service` — работа с пользователями
 - `task-service` — работа с задачами
 - `payment-service` — работа с платежами
 
-У каждого сервиса своя PostgreSQL база данных.
+У каждого сервиса собственная база данных PostgreSQL.
 
-`task-service` не обращается напрямую к базе пользователей. Для проверки пользователя он отправляет HTTP-запрос в `user-service`.
-
-`payment-service` работает со своей базой данных и содержит отдельную бизнес-логику для платежей, транзакций, состояний платежей и идемпотентности.
+`task-service` взаимодействует с `user-service` через HTTP.
 
 ## Архитектура
 
 ```text
-                         Client
-                           |
-              +------------+------------+
-              |            |            |
-              v            v            v
-        user-service  task-service  payment-service
-              |            |            |
-              v            v            v
-           user-db       task-db     payment-db
+                      Client
+                         |
+            +------------+------------+
+            |            |            |
+            v            v            v
+      user-service  task-service  payment-service
+            |            |            |
+            v            v            v
+         user-db       task-db     payment-db
 
 task-service ---- HTTP request ----> user-service
 ```
 
 ## Структура сервисов
 
-Сервисы разделены на несколько слоев:
-
 ```text
-api/
-    HTTP endpoints
-
-services/
-    бизнес-логика
-
-repositories/
-    работа с базой данных
-
-models/
-    SQLAlchemy модели
-
-schemas/
-    Pydantic схемы
-
-db/
-    подключение к PostgreSQL
+api/             HTTP endpoints
+services/        Бизнес-логика
+repositories/    Работа с базой данных
+models/          SQLAlchemy модели
+schemas/         Pydantic схемы
+db/              Подключение к PostgreSQL
 ```
-
-Такое разделение позволяет держать HTTP-логику, бизнес-логику и работу с базой данных отдельно друг от друга.
 
 ## Payment Service
 
 Основные возможности:
 
-- создание платежей
-- получение платежа по ID
-- получение списка платежей с pagination
-- валидация суммы платежа
-- валидация валюты
-- хранение суммы через Decimal
+- создание и получение платежей
+- pagination
+- валидация суммы и валюты
+- использование Decimal для денежных сумм
 - PostgreSQL constraints
 - Alembic migrations
-- создание PaymentAttempt
-- транзакции
-- rollback при ошибках
+- транзакции и rollback
 - конкурентное обновление платежей
 - PostgreSQL row-level locking
 - Payment State Machine
-- проверка допустимых переходов между состояниями
-- обработка конкурентных изменений статуса
-- идемпотентное создание платежей
-- UUID/GUID в качестве Idempotency-Key
-- защита от создания дубликатов
+- идемпотентность создания платежей
+- атомарная вставка через PostgreSQL ON CONFLICT
 
 ### API endpoints
 
@@ -93,35 +67,41 @@ db/
 | POST | /payments/{id}/succeed | Успешное завершение |
 | POST | /payments/{id}/fail | Неуспешное завершение |
 
-Для создания платежа необходимо передавать HTTP-заголовок Idempotency-Key в формате UUID.
+## Transactions and locking — Week 3
 
-## Payment transaction
+Для работы с транзакциями используются:
 
-Создание Payment и PaymentAttempt выполняется в рамках одной транзакции.
+- COMMIT
+- ROLLBACK
+- SELECT FOR UPDATE
+- PostgreSQL READ COMMITTED
+- pessimistic locking
+- row-level locks
 
-Упрощенно:
+При ошибке до завершения транзакции выполняется rollback.
+
+Для предотвращения lost update используется:
+
+```sql
+SELECT ... FOR UPDATE;
+```
+
+Пример конкурентного изменения суммы:
 
 ```text
-BEGIN
+Initial amount: 100.00
 
-create Payment
-create PaymentAttempt
-
+Thread 1:
+100.00 -> 110.00
 COMMIT
+
+Thread 2:
+waits for Thread 1
+110.00 -> 120.00
+COMMIT
+
+Final amount: 120.00
 ```
-
-Если между операциями возникает ошибка:
-
-```text
-BEGIN
-
-create Payment
-ERROR
-
-ROLLBACK
-```
-
-В результате в базе не остается частично выполненной операции.
 
 Подробнее:
 
@@ -129,56 +109,9 @@ ROLLBACK
 docs/transactions.md
 ```
 
-## Concurrency
-
-В проекте есть тест конкурентного обновления одного платежа из двух Python threads.
-
-Оба потока работают с одной записью, но используется PostgreSQL:
-
-```sql
-SELECT ... FOR UPDATE
-```
-
-Первый поток получает row-level lock.
-
-Второй поток пытается получить тот же lock и ждет завершения первой транзакции.
-
-Пример:
-
-```text
-Initial amount: 100.00
-
-Process 1:
-100.00 -> 110.00
-COMMIT
-
-Process 2:
-waits for Process 1
-110.00 -> 120.00
-COMMIT
-
-Final amount: 120.00
-```
-
-Это предотвращает проблему lost update.
-
-## Transactions and locking
-
-Основные используемые механизмы:
-
-- BEGIN
-- COMMIT
-- ROLLBACK
-- SELECT ... FOR UPDATE
-- PostgreSQL READ COMMITTED
-- pessimistic locking
-- row-level locks
-
-Проект также использовался для практического изучения deadlock-сценариев между двумя PostgreSQL transactions.
-
 ## Payment State Machine — Week 4
 
-Платеж имеет определенный жизненный цикл.
+Платеж имеет определенный жизненный цикл:
 
 ```text
                   CREATED
@@ -208,17 +141,13 @@ SUCCEEDED и FAILED являются терминальными состояни
 payment-service/src/app/services/payment_state_machine.py
 ```
 
-HTTP-слой не содержит бизнес-логики переходов.
-
-При попытке выполнить недопустимый переход API возвращает:
+При недопустимом переходе API возвращает:
 
 ```text
 409 Conflict
 ```
 
 Для конкурентного изменения статуса используется SELECT FOR UPDATE.
-
-Если два запроса одновременно пытаются перевести один платеж в разные конечные состояния, один переход выполняется, а второй отклоняется после проверки актуального состояния.
 
 Тестами покрыты все 16 комбинаций переходов:
 
@@ -227,9 +156,9 @@ HTTP-слой не содержит бизнес-логики переходов
 
 ## Idempotency — Week 5
 
-Идемпотентность предотвращает повторное создание платежа при повторной отправке одного и того же запроса.
+Идемпотентность предотвращает повторное создание платежа при повторной отправке одной операции.
 
-Клиент передает уникальный UUID в HTTP-заголовке:
+Клиент передает UUID в HTTP-заголовке:
 
 ```http
 POST /payments
@@ -237,7 +166,7 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
 Content-Type: application/json
 ```
 
-Тело запроса:
+Пример данных:
 
 ```json
 {
@@ -247,33 +176,22 @@ Content-Type: application/json
 }
 ```
 
-Idempotency-Key хранится непосредственно в таблице payments, поскольку ключ относится к конкретному платежу.
+Idempotency-Key хранится непосредственно в таблице payments.
 
-В PostgreSQL ключ имеет тип UUID и защищен уникальным индексом.
+Ключ имеет тип UUID и защищен уникальным индексом PostgreSQL.
 
-### Повторный запрос
+### Request behavior
 
-Если клиент повторно отправляет запрос с тем же ключом и теми же данными, новый платеж не создается.
+| Key | Request data | Result |
+|-----|--------------|--------|
+| New key | New payment data | New Payment |
+| Existing key | Same data | Existing Payment |
+| Existing key | Different data | 409 Conflict |
+| Different key | Same data | New Payment |
 
-Сервис возвращает существующий платеж с тем же ID.
+При повторном запросе возвращается актуальное состояние существующего платежа, а не сохраненная копия первоначального HTTP-ответа.
 
-```text
-Request 1 -> Payment ID 60
-Request 2 -> Payment ID 60
-Request 3 -> Payment ID 60
-
-Total payments: 1
-```
-
-Возвращается актуальное состояние существующего платежа, а не сохраненная копия первоначального HTTP-ответа.
-
-### Один ключ и разные данные
-
-Если клиент использует тот же ключ, но изменяет merchant_id, amount или currency, сервер возвращает:
-
-```text
-409 Conflict
-```
+При использовании одного ключа с разными данными:
 
 ```json
 {
@@ -281,59 +199,142 @@ Total payments: 1
 }
 ```
 
-Первоначальный платеж не изменяется.
+## Race Condition and atomic operations
 
-### Concurrent idempotency
-
-Обычной проверки наличия ключа недостаточно при параллельных запросах.
-
-Два потока могут одновременно проверить ключ и попытаться создать платеж.
-
-Для предотвращения race condition используется уникальный индекс PostgreSQL.
-
-Если создание платежа приводит к IntegrityError, сервис выполняет rollback и повторно ищет платеж по ключу.
-
-Если платеж найден, проверяются данные запроса.
+Первоначальная реализация использовала предварительную проверку наличия ключа перед созданием платежа.
 
 ```text
-20 concurrent requests
-          |
-          v
-   Same UUID key
-          |
-          v
-PostgreSQL unique index
-          |
-          v
-      1 Payment
-          |
-          v
-All requests return the same Payment ID
+SELECT
+Check existing payment
+INSERT
 ```
 
-Основная бизнес-логика идемпотентности находится в:
+При конкурентных запросах несколько потоков могли одновременно не найти платеж и попытаться выполнить INSERT.
+
+Уникальный индекс предотвращал сохранение дубликатов, но конфликт обрабатывался через IntegrityError и rollback.
+
+После ревью предварительная проверка была удалена.
+
+Теперь используется атомарная вставка:
+
+```sql
+INSERT INTO payments (...)
+VALUES (...)
+ON CONFLICT (idempotency_key)
+DO NOTHING
+RETURNING *;
+```
+
+Решение о возможности вставки принимает PostgreSQL.
+
+### Current implementation
 
 ```text
-payment-service/src/app/services/payment_service.py
+POST /payments
+       |
+       v
+INSERT ON CONFLICT DO NOTHING
+       |
+       +----------------------+
+       |                      |
+       v                      v
+Payment inserted          Conflict
+       |                      |
+       |                SELECT FOR UPDATE
+       |                      |
+       |                Compare request data
+       |                  /           \
+       |               Same         Different
+       |                 |              |
+       v                 v              v
+     COMMIT            COMMIT        ROLLBACK
+       |                 |              |
+       v                 v              v
+     200 OK            200 OK       409 Conflict
 ```
 
-### Idempotency tests
+В Repository используются методы:
 
-Автоматические тесты проверяют:
+- create_if_absent()
+- get_by_idempotency_key_for_update()
 
-- повторный запрос возвращает тот же платеж
-- одинаковый ключ с разными данными возвращает ошибку
-- 20 параллельных запросов создают ровно один платеж
+Если вставка произошла успешно, возвращается новый Payment.
 
-Для конкурентного тестирования используются:
+Если ключ уже существует, сервис получает существующий Payment с блокировкой строки и сравнивает merchant_id, amount и currency.
+
+Повторные запросы больше не требуют обработки IntegrityError как штатного сценария.
+
+## Concurrent idempotency
+
+Для проверки конкурентных запросов используются:
 
 - ThreadPoolExecutor
 - 20 Python threads
 - Barrier
 - FastAPI TestClient
 - PostgreSQL
+- pg_blocking_pids()
 
-Тест проверяет, что все 20 запросов получают HTTP 200 и одинаковый Payment ID, а в базе данных существует только одна запись с данным ключом.
+Barrier синхронизирует потоки непосредственно перед вызовом метода атомарной вставки.
+
+### Identical requests
+
+```text
+20 concurrent requests
+Same UUID
+Same request data
+        |
+        v
+PostgreSQL atomic insert
+        |
+        v
+1 Payment
+```
+
+Проверяется:
+
+- все 20 запросов получают HTTP 200
+- все ответы содержат одинаковый Payment ID
+- в PostgreSQL существует только один Payment
+
+### Different request data
+
+20 потоков используют один UUID:
+
+- 10 запросов с суммой 100 EUR
+- 10 запросов с суммой 200 EUR
+
+Ожидаемый результат:
+
+```text
+10 successful responses
+10 conflict responses
+1 Payment
+```
+
+Сумма сохраненного платежа зависит от того, какая транзакция успешно выполнит вставку первой.
+
+### Concurrent COMMIT and ROLLBACK
+
+Добавлены отдельные тесты, проверяющие ожидание конкурентной транзакции.
+
+При COMMIT первый платеж сохраняется, а второй запрос получает существующий Payment.
+
+При ROLLBACK первый платеж не сохраняется, а ожидающий запрос может создать новый Payment.
+
+Для проверки реальной блокировки PostgreSQL используется:
+
+```sql
+SELECT pg_blocking_pids(...);
+```
+
+## PaymentAttempt
+
+Модель PaymentAttempt и таблица payment_attempts сохранены.
+
+Автоматическое создание PaymentAttempt при создании Payment удалено, поскольку фактическая обработка платежа на этом этапе еще не начинается.
+
+Полноценная логика попыток обработки пока не реализована.
 
 ## Docker
 
@@ -349,7 +350,7 @@ docker compose up -d --build
 docker compose ps
 ```
 
-Основные сервисы доступны локально:
+### Services
 
 ```text
 task-service     http://localhost:8000
@@ -357,7 +358,7 @@ user-service     http://localhost:8001
 payment-service  http://localhost:8002
 ```
 
-Swagger:
+### Swagger
 
 ```text
 http://localhost:8000/docs
@@ -365,7 +366,7 @@ http://localhost:8001/docs
 http://localhost:8002/docs
 ```
 
-PostgreSQL:
+### PostgreSQL
 
 ```text
 user-db     localhost:5433
@@ -375,7 +376,7 @@ payment-db  localhost:5435
 
 ## Payment database
 
-Для локального подключения к payment-db:
+Локальное подключение через pgAdmin:
 
 ```text
 Host: localhost
@@ -385,8 +386,6 @@ Username: postgres
 Password: postgres
 ```
 
-Базу можно открыть через pgAdmin.
-
 Основные таблицы:
 
 ```text
@@ -395,22 +394,41 @@ payment_attempts
 alembic_version
 ```
 
-Основные поля таблицы payments:
+Проверка уровня изоляции:
+
+```bash
+docker compose exec payment-db psql -U postgres -d payments -c "SHOW transaction_isolation;"
+```
 
 ```text
-id
-merchant_id
-amount
-currency
-status
-created_at
-updated_at
-idempotency_key
+read committed
 ```
+
+## Database migrations
+
+Миграции находятся в:
+
+```text
+payment-service/alembic/versions/
+```
+
+Текущая миграция:
+
+```text
+8c2f4a91d7b3 (head)
+```
+
+Проверка:
+
+```bash
+docker compose exec payment-service python -m alembic current
+```
+
+Миграция добавляет UUID idempotency_key и уникальный индекс в таблицу payments.
 
 ## Tests
 
-Запуск всех тестов payment-service:
+Запуск всех тестов:
 
 ```bash
 docker compose exec payment-service python -m pytest -v
@@ -419,7 +437,7 @@ docker compose exec payment-service python -m pytest -v
 Текущий результат:
 
 ```text
-31 passed
+34 passed
 ```
 
 ### Test coverage
@@ -431,44 +449,17 @@ docker compose exec payment-service python -m pytest -v
 | test_payment_state_machine.py | 16 |
 | test_payment_api.py | 5 |
 | test_state_machine_concurrency.py | 1 |
-| test_idempotency.py | 3 |
-| Total | 31 |
-
-### Transaction concurrency test
-
-```bash
-docker compose exec payment-service python -m pytest tests/test_transactions.py::test_concurrent_payment_update -s -v
-```
-
-Пример результата:
-
-```text
-Process 1 locked payment. Amount: 100.00
-Process 2 is trying to lock the same payment...
-Process 2 is blocked by Process 1
-Process 1 committed. Amount: 110.00
-Process 2 got the lock. Amount: 110.00
-Process 2 committed. Amount: 120.00
-
-PASSED
-```
-
-### State machine tests
-
-```bash
-docker compose exec payment-service python -m pytest tests/test_payment_state_machine.py -v
-```
-
-### State machine concurrency test
-
-```bash
-docker compose exec payment-service python -m pytest tests/test_state_machine_concurrency.py -v
-```
+| test_idempotency.py | 6 |
+| Total | 34 |
 
 ### Idempotency tests
 
 ```bash
 docker compose exec payment-service python -m pytest tests/test_idempotency.py -v
+```
+
+```text
+6 passed
 ```
 
 ### 20 concurrent requests test
@@ -477,50 +468,65 @@ docker compose exec payment-service python -m pytest tests/test_idempotency.py -
 docker compose exec payment-service python -m pytest tests/test_idempotency.py::test_twenty_concurrent_requests_create_one_payment -v
 ```
 
-## Code quality
+### Repeated concurrency testing
 
-Проверка Ruff:
+Конкурентный тест был успешно запущен 50 раз подряд.
+
+```text
+Test runs: 50
+Threads per run: 20
+Total requests: 1000
+Successful test runs: 50
+Failed test runs: 0
+```
+
+Каждый запуск использует новый UUID и проверяет создание ровно одного платежа.
+
+PowerShell:
+
+```powershell
+for ($i = 1; $i -le 50; $i++) {
+    Write-Host "Run $i / 50"
+
+    docker compose exec -T payment-service python -m pytest tests/test_idempotency.py::test_twenty_concurrent_requests_create_one_payment -q
+
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "FAILED ON RUN $i"
+        break
+    }
+}
+```
+
+### State machine tests
+
+```bash
+docker compose exec payment-service python -m pytest tests/test_payment_state_machine.py -v
+```
+
+### Transaction tests
+
+```bash
+docker compose exec payment-service python -m pytest tests/test_transactions.py -v
+```
+
+## Code quality
 
 ```bash
 docker compose exec payment-service python -m ruff check src tests
 ```
 
-Текущий результат:
-
 ```text
 All checks passed!
 ```
 
-## Database migrations
+## Current limitations
 
-Для управления структурой базы данных используется Alembic.
-
-Миграции payment-service находятся в:
-
-```text
-payment-service/alembic/versions/
-```
-
-Они включают:
-
-- создание таблицы payments
-- создание таблицы payment_attempts
-- изменение типа суммы платежа
-- ограничения для суммы платежа
-- добавление idempotency_key
-- создание уникального индекса для idempotency_key
-
-Проверка текущей миграции:
-
-```bash
-docker compose exec payment-service python -m alembic current
-```
-
-Текущая миграция:
-
-```text
-8c2f4a91d7b3 (head)
-```
+- Idempotency-Key является глобально уникальным.
+- Срок хранения ключей пока не ограничен.
+- Возвращается актуальное состояние платежа.
+- Полноценная обработка PaymentAttempt не реализована.
+- Требуется дополнительная проверка точности денежных сумм.
+- Конкурентные тесты проверяют конкретные сценарии, но не гарантируют отсутствие всех возможных race conditions.
 
 ## Technologies
 
@@ -543,35 +549,23 @@ Latest published release:
 v1.1.0
 ```
 
-Основные изменения относительно v1.0.0:
-
-- добавлен payment-service
-- добавлена отдельная payment database
-- добавлены Alembic migrations
-- добавлены payment validation и pagination
-- добавлен PaymentAttempt
-- добавлены транзакции и rollback
-- добавлены concurrency tests
-- добавлен PostgreSQL row-level locking
-- переработана структура task-service
-
 ### Latest development
 
 Week 4:
 
 - Payment State Machine
 - terminal states
-- validation of state transitions
+- state transition validation
 - concurrent state transitions
-- state machine and API tests
 
 Week 5:
 
-- payment idempotency
 - UUID Idempotency-Key
 - PostgreSQL unique index
-- duplicate payment prevention
-- request data validation
-- concurrent idempotency
-- 20 concurrent requests test
-- 31 passing tests
+- atomic INSERT ON CONFLICT
+- concurrent request handling
+- SELECT FOR UPDATE
+- concurrent COMMIT and ROLLBACK tests
+- removal of unnecessary PaymentAttempt creation
+- 34 passing tests
+- 50 successful repeated concurrency tests
